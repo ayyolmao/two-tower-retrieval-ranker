@@ -17,6 +17,10 @@ Usage
     python -m src.training.train_two_tower
     python -m src.training.train_two_tower --embedding-dim 32 --epochs 10
 
+    A checkpoint is saved to artifacts/{event}_{size}/checkpoint.pt by default
+    (pass --no-checkpoint to skip). src/retrieval/build_index.py loads it to
+    export item embeddings and build a FAISS index.
+
 Prerequisites
 -------------
     data/processed/flat/50m/likes_{train,val,test}.parquet must exist AND
@@ -103,6 +107,14 @@ def _select_device() -> torch.device:
     return torch.device("mps") if torch.backends.mps.is_available() else torch.device("cpu")
 
 
+def _artifacts_dir(event: str, size: str) -> Path:
+    """artifacts/{event}_{size}/ -- where checkpoints and, later, FAISS index
+    build outputs (src/retrieval/build_index.py) are written. Shared between
+    the two modules so the save-side and load-side path conventions can't
+    drift apart."""
+    return Path("artifacts") / f"{event}_{size}"
+
+
 def _sample_explicit_negatives(
     neg_sampler: str,
     random_sampler: RandomNegativeSampler | None,
@@ -140,9 +152,16 @@ def run(
     n_negatives: int = 5,
     eval_every: int = 1,
     seed: int = 42,
+    checkpoint_path: str | Path | None = None,
 ) -> dict[str, dict[str, float]]:
     """Train the two-tower model, evaluate on val+test, log to MLflow, and
     print a two-tower-vs-popularity-baseline comparison table.
+
+    checkpoint_path: if given, model.state_dict() (+ enough metadata to
+    reconstruct the model and reload the right splits) is torch.save'd here
+    after training -- this is what src/retrieval/build_index.py later loads
+    to export item embeddings and build a FAISS index. None (the default)
+    skips saving, e.g. for fast test-only calls to run().
 
     Returns a nested dict: {model_name: {split/metric: value}}.
     """
@@ -233,6 +252,25 @@ def run(
                 **{f"test/{k}": v for k, v in test_metrics.items()},
             }
 
+            if checkpoint_path is not None:
+                checkpoint_path = Path(checkpoint_path)
+                checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(
+                    {
+                        "model_state_dict": model.state_dict(),
+                        "n_users": n_users,
+                        "n_items": n_items,
+                        "embedding_dim": embedding_dim,
+                        "event": event,
+                        "size": size,
+                        "fmt": fmt,
+                        "seed": seed,
+                        "test_metrics": test_metrics,
+                    },
+                    checkpoint_path,
+                )
+                print(f"Saved checkpoint to {checkpoint_path}")
+
         # --- Popularity baseline, same splits, for an apples-to-apples comparison ---
         pop = PopularityBaseline()
         pop.fit(train_df)
@@ -282,7 +320,19 @@ def main() -> None:
     parser.add_argument("--n-negatives", type=int, default=5)
     parser.add_argument("--eval-every", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--checkpoint-path", default=None,
+        help="Override the default artifacts/{event}_{size}/checkpoint.pt save location.",
+    )
+    parser.add_argument(
+        "--no-checkpoint", dest="save_checkpoint", action="store_false", default=True,
+        help="Skip saving a checkpoint (faster dev runs with no disk I/O side effect).",
+    )
     args = parser.parse_args()
+
+    checkpoint_path = None
+    if args.save_checkpoint:
+        checkpoint_path = args.checkpoint_path or (_artifacts_dir(args.event, args.size) / "checkpoint.pt")
 
     run(
         event=args.event,
@@ -297,6 +347,7 @@ def main() -> None:
         n_negatives=args.n_negatives,
         eval_every=args.eval_every,
         seed=args.seed,
+        checkpoint_path=checkpoint_path,
     )
 
 

@@ -45,8 +45,10 @@ explicit and measured.
 
 The two towers are trained jointly with **in-batch softmax cross-entropy**: each
 positive (user, item) pair treats every other item in the batch as a hard negative.
-The retrieval score is the **dot product of L2-normalised** user and item embeddings.
-This mirrors the approach in the YouTube DNN and Sampling-Bias-Corrected Two-Tower papers.
+The retrieval score is the **raw (non-normalised) dot product** of user and item
+embeddings — not cosine similarity — which is why the FAISS index is built with
+`IndexFlatIP` (inner product) rather than a normalized index. This mirrors the
+approach in the YouTube DNN and Sampling-Bias-Corrected Two-Tower papers.
 
 ### Feature inputs (Phase 1 scope)
 
@@ -116,7 +118,7 @@ This checklist mirrors the project's phased task plan and doubles as a progress 
 - [ ] Negative sampling (random + popularity-weighted)
 - [ ] User tower + item tower with in-batch negatives
 - [ ] Ablations: embedding dim, negative sampling, history length
-- [ ] Export item embeddings + build FAISS index
+- [x] Export item embeddings + build FAISS index
 - [ ] Ranker (XGBoost LambdaMART or DCN-v2)
 - [ ] Full-pipeline eval (Recall@100, NDCG@10, MRR@10, p95 latency)
 - [ ] FastAPI `/recommendations/{user_id}` endpoint
