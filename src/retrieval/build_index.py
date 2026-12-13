@@ -89,7 +89,10 @@ def run(
     ckpt = torch.load(checkpoint_path, map_location=device)
 
     model = TwoTowerModel(
-        n_users=ckpt["n_users"], n_items=ckpt["n_items"], embedding_dim=ckpt["embedding_dim"]
+        n_users=ckpt["n_users"],
+        n_items=ckpt["n_items"],
+        embedding_dim=ckpt["embedding_dim"],
+        normalize=ckpt.get("normalize", False),  # older checkpoints predate this key
     ).to(device)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()

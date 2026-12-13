@@ -118,3 +118,23 @@ class TestSnapshotState:
         model.load_state_dict(snap)
         ranked = _score_and_rank(model, [0], seen_by_user={}, device=torch.device("cpu"), n=5)
         assert ranked == [[2, 0, 1, 3, 4]]
+
+
+class TestLogQTables:
+    def test_in_batch_expected_counts_follow_item_frequency(self):
+        import numpy as np
+        import pandas as pd
+        from src.training.train_two_tower import _log_q_tables
+
+        # item 0: 3 positives, item 1: 1 positive, item 2: none (label 0 only)
+        train_df = pd.DataFrame(
+            {"user_idx": [0, 1, 2, 0, 1], "item_idx": [0, 0, 0, 1, 2], "label": [1, 1, 1, 1, 0]}
+        )
+        in_batch, explicit = _log_q_tables(
+            train_df, n_items=3, batch_size=8, neg_sampler="random",
+            n_negatives=6, popularity_sampler=None, device=torch.device("cpu"),
+        )
+        expected = torch.log(torch.tensor([8 * 3 / 4, 8 * 1 / 4]))
+        assert torch.allclose(in_batch[:2], expected)
+        assert torch.isfinite(in_batch[2])                          # clamped, not -inf
+        assert torch.allclose(explicit, torch.full((3,), float(np.log(6 / 3))))

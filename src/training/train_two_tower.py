@@ -2,20 +2,18 @@
 negative sampling, sampled-softmax loss, brute-force eval against the
 popularity baseline.
 
-Known limitation: in-batch negatives are implicitly popularity-biased
-(popular items appear more often as positives, hence more often as
-negatives too). The standard fix is a logQ correction subtracted from the
-in-batch logits before softmax. This is deliberately deferred here -- the
-acceptance bar is "beats the popularity baseline on Recall@100," not
-"correctly debiased sampled softmax," and the false-negative mask in
-src/models/two_tower.py's in_batch_logits already fixes the one in-batch
-issue that's an outright correctness bug rather than a training-dynamics
-refinement.
+Defaults are the tuned settings (logQ correction + weight decay 1e-5,
+50 epochs, best epoch picked by val/recall@100). In-batch negatives are
+popularity-biased (popular items show up as negatives more often); logQ
+(Yi et al. 2019) subtracts log expected sample count from each logit to
+undo that. Reproduce the untuned v1 model with:
+    --no-logq --weight-decay 1e-6 --epochs 20
 
 Usage
 -----
     python -m src.training.train_two_tower
     python -m src.training.train_two_tower --embedding-dim 32 --epochs 10
+    python -m src.training.train_two_tower --no-logq --weight-decay 1e-6 --epochs 20   # v1
 
     A checkpoint is saved to artifacts/{event}_{size}/checkpoint.pt by default
     (pass --no-checkpoint to skip). src/retrieval/build_index.py loads it to
@@ -150,6 +148,60 @@ def _sample_explicit_negatives(
     return torch.from_numpy(neg_idx_np).to(device=device, dtype=torch.long)
 
 
+def _log_q_tables(
+    train_df,
+    n_items: int,
+    batch_size: int,
+    neg_sampler: str,
+    n_negatives: int,
+    popularity_sampler: PopularityNegativeSampler | None,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-item log expected counts for logQ correction, both (n_items,).
+
+    in-batch: a batch draws batch_size positives from the label==1 train
+    rows, so item j's expected count is batch_size * freq_j / n_positives.
+    explicit: the sum over active samplers of n_negatives * q_sampler(j)
+    (uniform for 'random', the fitted (count+1)^0.75 probs for
+    'popularity'). Approximate, since samplers also reject seen items.
+    Clamped away from 0 so items that never occur stay finite.
+    """
+    pos = train_df.loc[train_df["label"] == 1, "item_idx"].to_numpy()
+    freq = np.bincount(pos, minlength=n_items).astype(np.float64)
+    in_batch = batch_size * freq / max(len(pos), 1)
+
+    explicit = np.zeros(n_items, dtype=np.float64)
+    if neg_sampler in ("random", "both"):
+        explicit += n_negatives / n_items
+    if neg_sampler in ("popularity", "both"):
+        explicit += n_negatives * popularity_sampler.probs
+
+    def _log(x: np.ndarray) -> torch.Tensor:
+        return torch.from_numpy(np.log(np.clip(x, 1e-12, None))).to(device=device, dtype=torch.float32)
+
+    return _log(in_batch), _log(explicit)
+
+
+def _run_name(
+    embedding_dim: int, neg_sampler: str, weight_decay: float, logq: bool,
+    normalize: bool, temperature: float, batch_size: int,
+) -> str:
+    """MLflow child-run name; settings that differ from v1 (wd 1e-6, no logQ,
+    no normalize, t=1, batch 512) are appended."""
+    name = f"two-tower-{embedding_dim}d-{neg_sampler}"
+    if weight_decay != 1e-6:
+        name += f"-wd{weight_decay:g}"
+    if logq:
+        name += "-logq"
+    if normalize:
+        name += f"-norm-t{temperature:g}"
+    elif temperature != 1.0:
+        name += f"-t{temperature:g}"
+    if batch_size != 512:
+        name += f"-b{batch_size}"
+    return name
+
+
 def run(
     event: str = "likes",
     size: str = "50m",
@@ -157,13 +209,17 @@ def run(
     root: str | Path = "data/processed",
     embedding_dim: int = 64,
     batch_size: int = 512,
-    epochs: int = 20,
+    epochs: int = 50,
     lr: float = 1e-3,
     neg_sampler: str = "popularity",
     n_negatives: int = 5,
     eval_every: int = 1,
     seed: int = 42,
     checkpoint_path: str | Path | None = None,
+    weight_decay: float = 1e-5,
+    logq: bool = True,
+    normalize: bool = False,
+    temperature: float = 1.0,
 ) -> dict[str, dict[str, float]]:
     """Train the two-tower model, evaluate on val+test, log to MLflow, and
     print a two-tower-vs-popularity-baseline comparison table.
@@ -178,6 +234,12 @@ def run(
     highest val/recall@100 are restored before the test eval and checkpoint
     save, so the reported val metrics, test metrics and saved model all come
     from that one epoch (recorded as best_epoch). Ties keep the earlier epoch.
+
+    Tuning knobs (defaults reproduce the original v1 model):
+      weight_decay: Adam L2 penalty on both embedding tables.
+      logq: Yi et al. 2019 sampling-bias correction (see _log_q_tables).
+      normalize / temperature: L2-normalized towers (cosine) with logits
+        divided by temperature; temperature also applies without normalize.
 
     Returns a nested dict: {model_name: {split/metric: value}}.
     """
@@ -209,15 +271,23 @@ def run(
     dataset = InteractionDataset(train_df)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=True)
 
-    model = TwoTowerModel(n_users=n_users, n_items=n_items, embedding_dim=embedding_dim).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-6)
+    model = TwoTowerModel(
+        n_users=n_users, n_items=n_items, embedding_dim=embedding_dim, normalize=normalize
+    ).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+
+    item_log_q = neg_item_log_q = None
+    if logq:
+        item_log_q, neg_item_log_q = _log_q_tables(
+            train_df, n_items, batch_size, neg_sampler, n_negatives, popularity_sampler, device
+        )
 
     get_experiment()
     all_results: dict[str, dict[str, float]] = {}
 
     with start_run("two-tower", tags={"event": event, "size": size}):
         with start_run(
-            f"two-tower-{embedding_dim}d-{neg_sampler}",
+            _run_name(embedding_dim, neg_sampler, weight_decay, logq, normalize, temperature, batch_size),
             nested=True,
             params={
                 "embedding_dim": embedding_dim,
@@ -227,6 +297,10 @@ def run(
                 "neg_sampler": neg_sampler,
                 "n_negatives": n_negatives,
                 "seed": seed,
+                "weight_decay": weight_decay,
+                "logq": logq,
+                "normalize": normalize,
+                "temperature": temperature,
             },
         ):
             best_val = float("-inf")
@@ -249,7 +323,12 @@ def run(
                     b, k = neg_idx.shape
                     neg_emb = model.item_tower(neg_idx.reshape(-1)).reshape(b, k, -1)
 
-                    loss = sampled_softmax_loss(user_emb, pos_emb, pos_item_idx_batch, neg_emb)
+                    loss = sampled_softmax_loss(
+                        user_emb, pos_emb, pos_item_idx_batch, neg_emb,
+                        temperature=temperature,
+                        in_batch_log_q=item_log_q[pos_item_idx_batch] if logq else None,
+                        neg_log_q=neg_item_log_q[neg_idx] if logq else None,
+                    )
 
                     optimizer.zero_grad()
                     loss.backward()
@@ -298,6 +377,7 @@ def run(
                         "seed": seed,
                         "test_metrics": test_metrics,
                         "best_epoch": best_epoch,
+                        "normalize": normalize,
                     },
                     checkpoint_path,
                 )
@@ -343,7 +423,7 @@ def main() -> None:
     parser.add_argument("--root", default="data/processed")
     parser.add_argument("--embedding-dim", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=512)
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument(
         "--neg-sampler", choices=["random", "popularity", "both"], default="popularity",
@@ -360,6 +440,13 @@ def main() -> None:
         "--no-checkpoint", dest="save_checkpoint", action="store_false", default=True,
         help="Skip saving a checkpoint (faster dev runs with no disk I/O side effect).",
     )
+    parser.add_argument("--weight-decay", type=float, default=1e-5)
+    parser.add_argument(
+        "--logq", action=argparse.BooleanOptionalAction, default=True,
+        help="logQ sampling-bias correction (on by default; --no-logq disables).",
+    )
+    parser.add_argument("--normalize", action="store_true", help="L2-normalize tower outputs (cosine).")
+    parser.add_argument("--temperature", type=float, default=1.0, help="Divide logits by this in the loss.")
     args = parser.parse_args()
 
     checkpoint_path = None
@@ -380,6 +467,10 @@ def main() -> None:
         eval_every=args.eval_every,
         seed=args.seed,
         checkpoint_path=checkpoint_path,
+        weight_decay=args.weight_decay,
+        logq=args.logq,
+        normalize=args.normalize,
+        temperature=args.temperature,
     )
 
 
