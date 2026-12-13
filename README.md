@@ -91,12 +91,54 @@ python -m src.data.load --event likes
 `data/raw/` is gitignored; a tiny user-sampled subset lives in `data/sample/` so the
 pipeline is runnable without the large download.
 
-## Planned evaluation
+## Results (retrieval)
 
-- **Metrics:** Recall@K, NDCG@K, MRR@K (full-pipeline: Recall@100, NDCG@10, MRR@10) + serving p95 latency.
-- **Baselines:** popularity, matrix factorization.
-- **Splits:** time-based train / validation / test.
-- **Ablations:** embedding dim (32 / 64 / 128), negative sampling (random vs popularity-weighted vs in-batch), user-history length.
+Yambda `flat/50m` likes, deduped (first like per user–item) then 5-core:
+**33,014 items**. Per-user leave-one-out split (second-to-last like → val,
+last → test). Ranking is over the full catalog with train items excluded;
+at test time the user's val item is excluded too. All numbers are on the
+**test** split, from commit `e169f35`, logged to MLflow (`sqlite:///mlflow.db`).
+
+| Model | MLflow run | Recall@100 | NDCG@10 | MRR@10 |
+|---|---|---|---|---|
+| Random | (analytic, 100 / n_items) | ≈0.003 | – | – |
+| Popularity | `baselines/popularity` | 0.0453 | 0.0051 | 0.0033 |
+| ALS, 64 factors (`implicit`, α=40) | `baselines/mf-als-64d` | **0.1205** | 0.0105 | 0.0073 |
+| Two-tower v1 (no logQ, wd 1e-6) | `two-tower-64d-popularity` | 0.0713 | 0.0072 | 0.0050 |
+| **Two-tower tuned (logQ + wd 1e-5)** | `two-tower-64d-popularity-wd1e-05-logq` | 0.1203 | **0.0119** | **0.0080** |
+
+The tuned two-tower **ties ALS on Recall@100 and is ahead on NDCG@10 (+13%)
+and MRR@10 (+10%)**. Both are ID-only dot-product models, so a tie on recall
+is expected; features (history, metadata, audio embeddings) are where the
+two-tower is supposed to pull ahead.
+
+**Tuning (≈3h time box, one change at a time, picked on val Recall@100):**
+
+| Change vs v1 | val Recall@100 |
+|---|---|
+| v1 baseline | 0.0849 |
+| + logQ correction | 0.1296 |
+| + weight decay 1e-5 | 0.1249 |
+| + weight decay 1e-4 | 0.0602 |
+| + L2 normalize, τ=0.05 | 0.0674 |
+| + batch 2048 | 0.0798 |
+| **logQ + wd 1e-5, 50 epochs (best epoch 43)** | **0.1480** |
+
+Caveat: the tuned model's val→test drop (0.148 → 0.120) is bigger than
+ALS's (0.136 → 0.121). It was selected from ~7 runs on val; ALS was run once
+untuned. Treat the test column as the honest comparison.
+
+Reproduce:
+```bash
+python -m src.data.preprocess --event likes          # dedupe + k-core + LOO split
+python -m src.baselines.run_baselines                # popularity + ALS
+python -m src.training.train_two_tower               # tuned two-tower (defaults)
+python -m src.training.train_two_tower --no-logq --weight-decay 1e-6 --epochs 20   # v1
+python -m src.retrieval.build_index                  # FAISS IndexFlatIP
+```
+
+Next: an XGBoost LambdaMART ranker on top of retrieval candidates, with
+both the ALS and two-tower scores as features. Bar to beat: NDCG@10 0.0119.
 
 ## Roadmap
 
@@ -112,11 +154,11 @@ This checklist mirrors the project's phased task plan and doubles as a progress 
 
 ### Phase 1 — Two-Tower Retrieval + Ranker
 - [x] Architecture outline + MLflow experiment setup
-- [ ] Metrics: Recall@K, NDCG@K, MRR@K
-- [ ] Popularity + matrix-factorization baselines
-- [ ] Time-based train / validation / test split
-- [ ] Negative sampling (random + popularity-weighted)
-- [ ] User tower + item tower with in-batch negatives
+- [x] Metrics: Recall@K, NDCG@K, MRR@K
+- [x] Popularity + matrix-factorization baselines
+- [x] Per-user time-ordered leave-one-out split
+- [x] Negative sampling (random + popularity-weighted)
+- [x] User tower + item tower with in-batch negatives
 - [ ] Ablations: embedding dim, negative sampling, history length
 - [x] Export item embeddings + build FAISS index
 - [ ] Ranker (XGBoost LambdaMART or DCN-v2)
