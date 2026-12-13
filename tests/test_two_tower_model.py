@@ -203,3 +203,62 @@ class TestOverfitSmokeTest:
             assert torch.isfinite(loss)
 
         assert losses[-1] < 0.3 * losses[0]
+
+
+# ---------------------------------------------------------------------------
+# Tuning knobs: normalize, temperature, logQ (all off by default)
+# ---------------------------------------------------------------------------
+
+class TestTuningKnobs:
+    def _batch(self):
+        torch.manual_seed(0)
+        user_emb = torch.randn(4, 8)
+        pos_emb = torch.randn(4, 8)
+        pos_idx = torch.tensor([0, 1, 2, 3])
+        neg_emb = torch.randn(4, 3, 8)
+        return user_emb, pos_emb, pos_idx, neg_emb
+
+    def test_normalize_gives_unit_length_outputs_in_both_towers(self):
+        model = TwoTowerModel(n_users=5, n_items=10, embedding_dim=8, normalize=True)
+        u = model.user_tower(torch.arange(5))
+        v = model.all_item_embeddings()
+        assert torch.allclose(u.norm(dim=-1), torch.ones(5), atol=1e-5)
+        assert torch.allclose(v.norm(dim=-1), torch.ones(10), atol=1e-5)
+
+    def test_default_model_is_not_normalized(self):
+        model = TwoTowerModel(n_users=5, n_items=10, embedding_dim=8)
+        assert not torch.allclose(model.all_item_embeddings().norm(dim=-1), torch.ones(10))
+
+    def test_defaults_reproduce_original_loss(self):
+        u, p, idx, n = self._batch()
+        _, base = sampled_softmax_loss(u, p, idx, n, return_logits=True)
+        _, same = sampled_softmax_loss(
+            u, p, idx, n, return_logits=True, temperature=1.0, in_batch_log_q=None, neg_log_q=None
+        )
+        assert torch.equal(base, same)
+
+    def test_temperature_divides_logits(self):
+        u, p, idx, n = self._batch()
+        _, base = sampled_softmax_loss(u, p, idx, n, return_logits=True)
+        _, scaled = sampled_softmax_loss(u, p, idx, n, return_logits=True, temperature=0.5)
+        assert torch.allclose(scaled, base / 0.5)
+
+    def test_logq_subtracts_per_column_and_per_negative(self):
+        u, p, idx, n = self._batch()
+        in_batch_log_q = torch.tensor([0.1, 0.2, 0.3, 0.4])
+        neg_log_q = torch.full((4, 3), 0.7)
+        _, base = sampled_softmax_loss(u, p, idx, n, return_logits=True)
+        _, corr = sampled_softmax_loss(
+            u, p, idx, n, return_logits=True, in_batch_log_q=in_batch_log_q, neg_log_q=neg_log_q
+        )
+        # in-batch block: column j shifted by in_batch_log_q[j], diagonal included
+        assert torch.allclose(corr[:, :4], base[:, :4] - in_batch_log_q.unsqueeze(0))
+        assert torch.allclose(corr[:, 4:], base[:, 4:] - 0.7)
+
+    def test_logq_keeps_masked_entries_masked(self):
+        u, p, _, n = self._batch()
+        idx = torch.tensor([0, 0, 2, 3])  # rows 0 and 1 share an item -> masked off-diagonal
+        _, corr = sampled_softmax_loss(
+            u, p, idx, n, return_logits=True, in_batch_log_q=torch.zeros(4) + 0.5
+        )
+        assert torch.isinf(corr[0, 1]) and corr[0, 1] < 0

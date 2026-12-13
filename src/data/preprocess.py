@@ -1,6 +1,10 @@
 """Preprocess Yambda interaction parquets into model-ready train/val/test splits.
 
-Runs three sequential steps on a raw event parquet (output of src.data.download):
+Runs four sequential steps on a raw event parquet (output of src.data.download):
+  0. Dedupe: keep only each user's FIRST interaction with an item (on by default).
+     Users like, unlike and re-like the same track; without this, a user's held-out
+     test item can be a track they already liked in train or val. The evaluation
+     filters seen items, so those targets were unreachable for every model.
   1. k-core filtering: iteratively remove users/items with fewer than k interactions.
   2. Label assignment: likes -> label=1; listens -> label=1 if played_ratio_pct >= threshold.
   3. Time-based split (two strategies, selected by ``split_strategy``):
@@ -57,6 +61,39 @@ def _vocab_path(event: str, size: str, fmt: str, root: str | Path) -> Path:
 
 def _split_meta_path(event: str, size: str, fmt: str, root: str | Path) -> Path:
     return Path(root) / fmt / size / f"{event}_split_meta.json"
+
+
+def dedupe_interactions(
+    df: pd.DataFrame,
+    user_col: str = "uid",
+    item_col: str = "item_id",
+    timestamp_col: str = "timestamp",
+) -> pd.DataFrame:
+    """Keep only the earliest row per (user, item) pair.
+
+    The task being evaluated is "recommend a track the user hasn't interacted
+    with yet": every split's evaluation removes already-seen items before
+    ranking. Repeat interactions (like -> unlike -> re-like) break that
+    contract, because the newest event a leave-one-out split holds out can be
+    a track that is also in the user's train or val rows. Keeping the first
+    occurrence preserves when the user discovered the track.
+
+    Runs BEFORE k-core so that k counts distinct items per user (and distinct
+    users per item), not repeat events.
+
+    Note for listens: this keeps only the first play of each track, which
+    discards replay signal. Fine while the project trains on likes only;
+    revisit if listens become a training input.
+    """
+    before = len(df)
+    df = (
+        df.sort_values([user_col, timestamp_col], kind="stable")
+        .drop_duplicates(subset=[user_col, item_col], keep="first")
+        .reset_index(drop=True)
+    )
+    dropped = before - len(df)
+    print(f"Dedupe (user, item), keep first: dropped {dropped:,} of {before:,} rows ({dropped / max(before, 1):.1%})")
+    return df
 
 
 def kcore_filter(
@@ -260,17 +297,22 @@ def preprocess(
     train_frac: float = 0.8,
     val_frac: float = 0.1,
     play_threshold: int = 50,
+    dedupe: bool = True,
 ) -> tuple[Path, Path, Path, Path]:
-    """Full preprocessing pipeline: load → k-core → label → split → remap IDs → save.
+    """Full preprocessing pipeline: load → dedupe → k-core → label → split → remap IDs → save.
 
     ``split_strategy`` selects ``user_time`` (per-user leave-one-out, default) or
     ``global_time`` (global chronological cut at ``train_frac``/``val_frac``).
     ``train_frac``/``val_frac`` are ignored when ``split_strategy == "user_time"``.
+    ``dedupe`` keeps only each user's first interaction per item (see
+    ``dedupe_interactions``).
 
     Returns (train_path, val_path, test_path, vocab_path).
     """
     df = load_interactions(event, size=size, fmt=fmt, root=root)
 
+    if dedupe:
+        df = dedupe_interactions(df)
     df = kcore_filter(df, k=k)
     df = assign_labels(df, event, play_threshold=play_threshold)
 
@@ -314,6 +356,7 @@ def preprocess(
         json.dump(vocab, f, indent=2)
 
     meta = _build_split_meta(split_strategy, train, val, test)
+    meta["dedupe"] = dedupe
     with open(meta_path, "w") as f:
         json.dump(meta, f, indent=2)
 
@@ -345,6 +388,10 @@ def main() -> None:
     parser.add_argument("--train-frac", type=float, default=0.8, help="global_time only")
     parser.add_argument("--val-frac", type=float, default=0.1, help="global_time only")
     parser.add_argument("--play-threshold", type=int, default=50)
+    parser.add_argument(
+        "--keep-duplicates", dest="dedupe", action="store_false", default=True,
+        help="Skip the (user, item) dedupe step and keep repeat interactions.",
+    )
     args = parser.parse_args()
 
     preprocess(
@@ -355,6 +402,7 @@ def main() -> None:
         out=args.out,
         k=args.k,
         split_strategy=args.split_strategy,
+        dedupe=args.dedupe,
         train_frac=args.train_frac,
         val_frac=args.val_frac,
         play_threshold=args.play_threshold,
