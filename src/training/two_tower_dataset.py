@@ -1,10 +1,10 @@
 """PyTorch Dataset over (user_idx, item_idx) positive interaction pairs.
 
-One row per label==1 interaction, matching src/data/preprocess.py's
-one-row-per-interaction, non-deduplicated convention -- repeat interactions
-naturally get more training weight, the same signal-density philosophy
-MFBaseline's confidence-count weighting and PopularityBaseline's raw counts
-already use. Only label==1 rows are used as positives (label==0 rows carry
+One row per label==1 interaction. src/data/preprocess.py dedupes (user, item)
+pairs by default (first interaction kept), so each pair appears at most once;
+with --keep-duplicates, repeat interactions would get more training weight,
+the same way MFBaseline's confidence counts and PopularityBaseline's raw
+counts treat them. Only label==1 rows are used as positives (label==0 rows carry
 no positive-affinity signal for the softmax target, unlike the seen-item
 exclusion sets built elsewhere from ALL rows regardless of label).
 """

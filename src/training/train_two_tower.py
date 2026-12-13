@@ -40,6 +40,7 @@ from torch.utils.data import DataLoader
 
 from src.baselines.popularity import PopularityBaseline
 from src.baselines.run_baselines import (
+    _add_holdout_items,
     _build_eval_data,
     _build_seen_items,
     _check_split_strategy,
@@ -176,6 +177,7 @@ def run(
     print(f"  n_users={n_users:,}  n_items={n_items:,}")
 
     seen_by_user = _build_seen_items(train_df)
+    seen_for_test = _add_holdout_items(seen_by_user, val_df)
     val_users, val_relevant = _build_eval_data(val_df)
     test_users, test_relevant = _build_eval_data(test_df)
     print(f"  eval users: val={len(val_users):,}  test={len(test_users):,}")
@@ -244,7 +246,7 @@ def run(
                     log_metrics({f"val/{k}": v for k, v in val_metrics.items()}, step=epoch)
                     print(f"    val/recall@100={val_metrics['recall@100']:.4f}")
 
-            test_metrics = evaluate_split(model, test_users, test_relevant, seen_by_user, device)
+            test_metrics = evaluate_split(model, test_users, test_relevant, seen_for_test, device)
             log_metrics({f"test/{k}": v for k, v in test_metrics.items()}, step=epochs - 1)
 
             all_results["two-tower"] = {
@@ -279,7 +281,7 @@ def run(
             val_relevant, ks=(10, 100), metrics=("recall", "ndcg", "mrr"),
         )
         pop_test = evaluate(
-            [pop.recommend(uid, n=100, seen_items=seen_by_user.get(uid, frozenset())) for uid in test_users],
+            [pop.recommend(uid, n=100, seen_items=seen_for_test.get(uid, frozenset())) for uid in test_users],
             test_relevant, ks=(10, 100), metrics=("recall", "ndcg", "mrr"),
         )
         all_results["popularity"] = {

@@ -24,7 +24,7 @@ from pathlib import Path
 
 from src.baselines.mf import MFBaseline
 from src.baselines.popularity import PopularityBaseline
-from src.baselines.run_baselines import _check_split_strategy
+from src.baselines.run_baselines import _add_holdout_items, _check_split_strategy
 from src.eval.metrics import evaluate
 
 
@@ -245,3 +245,48 @@ class TestCheckSplitStrategy:
             json.dumps({"strategy": "user_time", "rows": {}})
         )
         _check_split_strategy("likes", "50m", "flat", tmp_path)  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# _add_holdout_items (test-time seen-map = train seen + val items)
+# ---------------------------------------------------------------------------
+
+class TestAddHoldoutItems:
+    def test_unions_per_user(self):
+        seen = {0: frozenset({10, 11}), 1: frozenset({12})}
+        val_df = _make_train_df([(0, 20, 1), (2, 21, 1)])
+
+        out = _add_holdout_items(seen, val_df)
+
+        assert out[0] == frozenset({10, 11, 20})  # in both train and val
+        assert out[1] == frozenset({12})          # train only (2-event user, no val row)
+        assert out[2] == frozenset({21})          # val only
+        assert set(out) == {0, 1, 2}
+
+    def test_does_not_mutate_input(self):
+        # Val eval still relies on the train-only seen-map.
+        seen = {0: frozenset({10})}
+        _add_holdout_items(seen, _make_train_df([(0, 20, 1)]))
+        assert seen == {0: frozenset({10})}
+
+    def test_label_zero_holdout_rows_are_also_excluded(self):
+        # Same rule as _build_seen_items: anything already heard is "seen",
+        # regardless of label.
+        out = _add_holdout_items({0: frozenset({10})}, _make_train_df([(0, 20, 0)]))
+        assert 20 in out[0]
+
+    def test_val_item_cannot_take_a_test_slot(self):
+        # End to end with popularity: item 2 is the most popular train item.
+        # User 3 never saw it in train, so on val it's recommended first.
+        # If user 3's val item IS item 2, test-time recs must exclude it.
+        seen = {3: frozenset({7, 3})}
+        val_df = _make_train_df([(3, 2, 1)])
+        seen_for_test = _add_holdout_items(seen, val_df)
+
+        pop = PopularityBaseline()
+        pop.fit(TRAIN_DF)
+        val_recs = pop.recommend(3, n=5, seen_items=seen[3])
+        test_recs = pop.recommend(3, n=5, seen_items=seen_for_test[3])
+
+        assert val_recs[0] == 2
+        assert 2 not in test_recs

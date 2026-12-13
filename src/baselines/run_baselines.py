@@ -88,6 +88,24 @@ def _build_seen_items(train_df: pd.DataFrame) -> dict[int, frozenset[int]]:
     }
 
 
+def _add_holdout_items(
+    seen_by_user: dict[int, frozenset[int]],
+    holdout_df: pd.DataFrame,
+) -> dict[int, frozenset[int]]:
+    """Return a NEW seen-map: train seen items plus every item in holdout_df.
+
+    Used for test-time evaluation so each user's val item (already liked,
+    so never recommendable in real serving) can't occupy a top-K slot.
+    Returns a new dict rather than mutating seen_by_user, because val
+    evaluation still needs the train-only seen-map.
+    """
+    extra = _build_seen_items(holdout_df)
+    return {
+        uid: seen_by_user.get(uid, frozenset()) | extra.get(uid, frozenset())
+        for uid in seen_by_user.keys() | extra.keys()
+    }
+
+
 def _build_eval_data(
     split_df: pd.DataFrame,
 ) -> tuple[list[int], list[set[int]]]:
@@ -152,6 +170,7 @@ def run(
     print(f"  n_users={n_users:,}  n_items={n_items:,}")
 
     seen_by_user = _build_seen_items(train_df)
+    seen_for_test = _add_holdout_items(seen_by_user, val_df)
 
     val_users,  val_relevant  = _build_eval_data(val_df)
     test_users, test_relevant = _build_eval_data(test_df)
@@ -186,7 +205,7 @@ def run(
             print(f"\nEvaluating {model_name} …")
             with start_run(model_name, nested=True, params=params):
                 val_metrics  = _evaluate_model(model, val_users,  val_relevant,  seen_by_user)
-                test_metrics = _evaluate_model(model, test_users, test_relevant, seen_by_user)
+                test_metrics = _evaluate_model(model, test_users, test_relevant, seen_for_test)
 
                 display_metrics = {
                     **{f"val/{k}": v  for k, v in val_metrics.items()},
