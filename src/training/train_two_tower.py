@@ -108,6 +108,16 @@ def _select_device() -> torch.device:
     return torch.device("mps") if torch.backends.mps.is_available() else torch.device("cpu")
 
 
+def _snapshot_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """Detached copy of the model's weights, safe from later optimizer steps.
+
+    model.state_dict() alone returns references to the live parameter
+    tensors; optimizer.step() updates those in place, so a "saved" best
+    state would silently become the final weights.
+    """
+    return {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+
 def _artifacts_dir(event: str, size: str) -> Path:
     """artifacts/{event}_{size}/ -- where checkpoints and, later, FAISS index
     build outputs (src/retrieval/build_index.py) are written. Shared between
@@ -164,6 +174,11 @@ def run(
     to export item embeddings and build a FAISS index. None (the default)
     skips saving, e.g. for fast test-only calls to run().
 
+    Best-epoch selection: after training, the weights from the epoch with the
+    highest val/recall@100 are restored before the test eval and checkpoint
+    save, so the reported val metrics, test metrics and saved model all come
+    from that one epoch (recorded as best_epoch). Ties keep the earlier epoch.
+
     Returns a nested dict: {model_name: {split/metric: value}}.
     """
     torch.manual_seed(seed)
@@ -214,6 +229,10 @@ def run(
                 "seed": seed,
             },
         ):
+            best_val = float("-inf")
+            best_epoch = None
+            best_val_metrics = None
+            best_state = None
             for epoch in range(epochs):
                 step_losses = []
                 for user_idx_batch, pos_item_idx_batch in loader:
@@ -245,12 +264,22 @@ def run(
                     val_metrics = evaluate_split(model, val_users, val_relevant, seen_by_user, device)
                     log_metrics({f"val/{k}": v for k, v in val_metrics.items()}, step=epoch)
                     print(f"    val/recall@100={val_metrics['recall@100']:.4f}")
+                    if val_metrics["recall@100"] > best_val:
+                        best_val = val_metrics["recall@100"]
+                        best_epoch = epoch + 1
+                        best_val_metrics = val_metrics
+                        best_state = _snapshot_state(model)
+                        print(f"    ↑ new best (epoch {best_epoch})")
+
+            model.load_state_dict(best_state)
+            log_metrics({"best_epoch": best_epoch})
+            print(f"Restored best epoch {best_epoch} (val/recall@100={best_val:.4f})")
 
             test_metrics = evaluate_split(model, test_users, test_relevant, seen_for_test, device)
             log_metrics({f"test/{k}": v for k, v in test_metrics.items()}, step=epochs - 1)
 
             all_results["two-tower"] = {
-                **{f"val/{k}": v for k, v in val_metrics.items()},
+                **{f"val/{k}": v for k, v in best_val_metrics.items()},
                 **{f"test/{k}": v for k, v in test_metrics.items()},
             }
 
@@ -268,6 +297,7 @@ def run(
                         "fmt": fmt,
                         "seed": seed,
                         "test_metrics": test_metrics,
+                        "best_epoch": best_epoch,
                     },
                     checkpoint_path,
                 )

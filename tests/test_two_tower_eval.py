@@ -6,6 +6,7 @@ closed-form and hand-verifiable. Pins:
     membership, not just shape, since exclusion uses -inf masking not removal)
   * ranking order matches the dot-product scores
   * evaluate_split wires ranking output into src.eval.metrics.evaluate correctly
+  * _snapshot_state copies weights instead of aliasing the live tensors
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from __future__ import annotations
 import torch
 
 from src.models.two_tower import TwoTowerModel
-from src.training.train_two_tower import _score_and_rank, evaluate_split
+from src.training.train_two_tower import _score_and_rank, _snapshot_state, evaluate_split
 
 
 def _hand_set_model() -> TwoTowerModel:
@@ -94,3 +95,26 @@ class TestEvaluateSplit:
         assert metrics["recall@10"] == 1.0
         assert metrics["mrr@10"] == 1.0
         assert metrics["ndcg@10"] == 1.0
+
+
+class TestSnapshotState:
+    def test_snapshot_is_not_aliased_to_live_weights(self):
+        model = _hand_set_model()
+        snap = _snapshot_state(model)
+        before = model.item_tower.embedding.weight.detach().clone()
+
+        with torch.no_grad():
+            model.item_tower.embedding.weight.add_(1.0)  # stand-in for optimizer.step()
+
+        assert torch.equal(snap["item_tower.embedding.weight"], before)
+        assert not torch.equal(model.item_tower.embedding.weight, before)
+
+    def test_restoring_snapshot_recovers_original_ranking(self):
+        model = _hand_set_model()
+        snap = _snapshot_state(model)
+        with torch.no_grad():
+            model.item_tower.embedding.weight.mul_(-1.0)  # reverses the ranking
+
+        model.load_state_dict(snap)
+        ranked = _score_and_rank(model, [0], seen_by_user={}, device=torch.device("cpu"), n=5)
+        assert ranked == [[2, 0, 1, 3, 4]]
